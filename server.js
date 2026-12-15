@@ -88,7 +88,7 @@ const MODEL_MAPPING = {
   'glm-flash': 'z-ai/glm-5.3-flash',
   'm3.1': 'minimaxai/minimax-m3.1-flash',
   'kimi': 'moonshotai/kimi-k3.1-pro',
-  'mini': 'thinkingmachines/inkling-2-mini',
+  'qwen': 'qwen/qwen4-35b-a3b',
   'mistral-large': 'mistralai/mistral-large-4-1t-a52b', // always the damn comma
 };
 
