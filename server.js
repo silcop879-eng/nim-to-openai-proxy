@@ -680,16 +680,59 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
         cleanup();
       });
-    } else {
+        } else {
+      let currentResponse = response;
+
+      let currentMessages = [...(baseRequest.messages || [])];
+      let accumulatedContent = '';
+      let accumulatedReasoning = '';
+      const MAX_CONTINUATIONS = 2;
+
+      for (let attempt = 0; attempt <= MAX_CONTINUATIONS; attempt++) {
+        const firstChoice = currentResponse.data?.choices?.[0];
+
+        if (!firstChoice) break;
+
+        const normalizedChoice = normalizeNonStreamChoice(firstChoice, usedModel);
+        const chunkContent = normalizedChoice.message?.content || '';
+        const chunkReasoning = normalizedChoice.message?.reasoning || '';
+
+        accumulatedContent += chunkContent;
+        if (chunkReasoning) {
+          accumulatedReasoning += (accumulatedReasoning ? '\n' : '') + chunkReasoning;
+        }
+
+        if (normalizedChoice.finish_reason !== 'length' || attempt === MAX_CONTINUATIONS || !chunkContent) {
+          break;
+        }
+
+        console.log(`[PROXY] Response hit max_tokens (finish_reason=length). Auto-continuing (${attempt + 1}/${MAX_CONTINUATIONS})...`);
+
+        currentMessages.push({ role: 'assistant', content: chunkContent });
+        currentMessages.push({
+          role: 'user',
+          content: 'Continue directly from where you left off without repeating anything.'
+        });
+
+        const nextCall = await callWithFallback(
+          { ...baseRequest, messages: currentMessages },
+          [usedModel],
+          ENABLE_THINKING_MODE,
+          reasoning_effort,
+          !!req.body.tools
+        );
+        currentResponse = nextCall.response;
+      }
+
       const openaiResponse = {
         id: `chatcmpl-${Date.now()}`,
         object: 'chat.completion',
-        model: usedModel, // actual model that answered, may differ from the requested alias
+        model: usedModel,
         created: Math.floor(Date.now() / 1000),
-        choices: (response.data.choices || []).map((choice, i) => {
+        choices: (currentResponse.data.choices || []).map((choice, i) => {
           const normalizedChoice = normalizeNonStreamChoice(choice, usedModel);
-          let content = normalizedChoice.message?.content || '';
-          const reasoning = normalizedChoice.message?.reasoning || '';
+          let content = i === 0 ? accumulatedContent : (normalizedChoice.message?.content || '');
+          const reasoning = i === 0 ? accumulatedReasoning : (normalizedChoice.message?.reasoning || '');
 
           const { content: cleanedContent, toolCalls: recoveredToolCalls } = extractLeakedToolCalls(content);
           content = cleanedContent;
@@ -705,7 +748,6 @@ app.post('/v1/chat/completions', async (req, res) => {
               ...(normalizedChoice.message?.tool_calls || []),
               ...recoveredToolCalls
             ];
-            // null content on tool-call turns matches real OpenAI responses
             if (!finalMessage.content || !finalMessage.content.trim()) {
               finalMessage.content = null;
             }
@@ -719,15 +761,14 @@ app.post('/v1/chat/completions', async (req, res) => {
             delete finalMessage.reasoning_content;
           }
 
-          const finalChoice = {
+          return {
             ...normalizedChoice,
             index: i,
             message: finalMessage,
-            ...(recoveredToolCalls.length > 0 && { finish_reason: 'tool_calls' })
+            finish_reason: recoveredToolCalls.length > 0 ? 'tool_calls' : 'stop'
           };
-          return finalChoice;
         }),
-        usage: response.data.usage || {
+        usage: currentResponse.data.usage || {
           prompt_tokens: 0,
           completion_tokens: 0,
           total_tokens: 0
