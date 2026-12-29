@@ -26,6 +26,7 @@ const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
 const DEBUG_MODE = process.env.DEBUG_MODE === 'true';
 
 const MAX_TOKENS_LIMIT = 65536;
+const LIVE_MODELS_CACHE_TTL_MS = Number(process.env.LIVE_MODELS_CACHE_TTL_MS) || 60000;
 
 // Shared keep-alive agent for connection reuse on long-lived deployments.
 const keepAliveAgent = new https.Agent({
@@ -39,9 +40,6 @@ const nim = axios.create({
   httpsAgent: keepAliveAgent
 });
 
-// Per-attempt timeout before falling back to the next model. Reasoning
-// models get a longer window since thinking delays first-token latency.
-// Check these against your platform's own request duration limit.
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 180000;
 const REASONING_REQUEST_TIMEOUT_MS = Number(process.env.REASONING_REQUEST_TIMEOUT_MS) || 480000;
 const VALIDATION_TIMEOUT_MS = 15000;
@@ -56,16 +54,13 @@ function validateConfig() {
   const fatal = (msg) => { console.error(`[FATAL] ${msg}`); process.exit(1); };
   if (!NIM_API_KEY) fatal('NIM_API_KEY is required. Get one at https://build.nvidia.com/');
   if (!CLIENT_AUTH_KEY) {
-    console.warn('[WARN] CLIENT_AUTH_KEY not set. All requests will be rejected with 403.');
+    console.warn('[WARN] CLIENT_AUTH_KEY not set. All protected requests will be rejected with 403.');
   }
 }
 validateConfig();
 
 // ─── Model Mapping ───────────────────────────────────────────────────────
 
-// Aliases are periodically re-checked against NIM's live catalog (see
-// validateModels() and GET /v1/models?live=true). Comments note the prior
-// backend model ID where an entry was swapped out for a dead catalog entry.
 const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'nvidia/nemotron-3-super-120b-a12b',
   'gpt-4': 'nvidia/nemotron-3-ultra-550b-a55b',
@@ -73,28 +68,26 @@ const MODEL_MAPPING = {
   'gpt-4-turbo': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'claude-3-opus': 'google/diffusiongemma-26b-a4b-it',
   'claude-3-sonnet': 'openai/gpt-oss-20b',
-  'gemini-pro': 'nvidia/llama-3.1-nemotron-70b-instruct', 
+  'gemini-pro': 'nvidia/llama-3.1-nemotron-70b-instruct',
   'gemini-turbo': 'nvidia/llama3-chatqa-1.5-70b',
   'gpt-3.5o': 'nvidia/nemotron-3.5-lightning-30b-a3b',
   'gpt-4-flash': 'deepseek-ai/deepseek-v4.1-flash',
   'gpt-4o': 'stepfun-ai/step-5-preview',
-  'mistral': 'mistralai/mistral-large-2-instruct', 
+  'mistral': 'mistralai/mistral-large-2-instruct',
   'mistral-turbo': 'nv-mistralai/mistral-nemo-12b-instruct',
-  'mistral-pro': 'mistralai/mistral-7b-instruct-v0.3', 
-  'mistral-fast': 'nvidia/mistral-nemo-minitron-8b-8k-instruct', 
+  'mistral-pro': 'mistralai/mistral-7b-instruct-v0.3',
+  'mistral-fast': 'nvidia/mistral-nemo-minitron-8b-8k-instruct',
   'google-light': 'google/gemma-4-31b-it',
   'google-lightest': 'meta/muse-glimmer-30b',
   'google-lighter': 'poolside/laguna-xs-2.1',
   'glm-flash': 'z-ai/glm-5.3-flash',
   'm3.1': 'minimaxai/minimax-m3.1-flash',
   'kimi': 'moonshotai/kimi-k3.1-pro',
-  'mistral-large': 'mistralai/mistral-large-4-1t-a52b', // always the damn comma
+  'mistral-large': 'mistralai/mistral-large-4-1t-a52b',
 };
 
-// Used when an unrecognized alias is requested. Must point at a live model.
 const DEFAULT_MODEL = 'google/diffusiongemma-26b-a4b-it';
 
-// Ordered by observed reliability/speed — an early failing model delays every fallback behind it.
 const FALLBACK_MODELS = [
   'google/diffusiongemma-26b-a4b-it',
   'google/gemma-4-31b-it',
@@ -107,7 +100,6 @@ const FALLBACK_MODELS = [
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
-// Malformed JSON body -> clean OpenAI-style error instead of Express's default HTML error page.
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({
@@ -139,7 +131,13 @@ function safeTimingEqual(a, b) {
 }
 
 app.use((req, res, next) => {
-  if (req.path === '/health' || req.path === '/v1/models' || req.path === '/') {
+  const isLiveModelsCheck = req.path === '/v1/models' && req.query.live === 'true';
+  const isPublicRoute =
+    req.path === '/health' ||
+    req.path === '/' ||
+    (req.path === '/v1/models' && !isLiveModelsCheck);
+
+  if (isPublicRoute) {
     return next();
   }
 
@@ -167,19 +165,43 @@ app.use((req, res, next) => {
   next();
 });
 
-// ─── Validation ─────────────────────────────────────────────────────────
+// ─── Validation & Live Catalog Cache ────────────────────────────────────
 
-// Shared by startup validateModels() and GET /v1/models?live=true.
-async function fetchLiveModelIds() {
-  const response = await nim.get('/models', {
-    headers: {
-      Authorization: `Bearer ${NIM_API_KEY}`,
-      'Content-Type': 'application/json'
-    },
-    timeout: VALIDATION_TIMEOUT_MS
-  });
+let liveModelsCache = { ids: null, expiresAt: 0 };
+let liveModelsInFlight = null;
 
-  return new Set((response.data.data || []).map(m => m.id));
+async function fetchLiveModelIds({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && liveModelsCache.ids && now < liveModelsCache.expiresAt) {
+    return liveModelsCache.ids;
+  }
+
+  if (!forceRefresh && liveModelsInFlight) {
+    return liveModelsInFlight;
+  }
+
+  liveModelsInFlight = (async () => {
+    const response = await nim.get('/models', {
+      headers: {
+        Authorization: `Bearer ${NIM_API_KEY}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: VALIDATION_TIMEOUT_MS
+    });
+
+    const ids = new Set((response.data.data || []).map(m => m.id));
+    liveModelsCache = {
+      ids,
+      expiresAt: Date.now() + LIVE_MODELS_CACHE_TTL_MS
+    };
+    return ids;
+  })();
+
+  try {
+    return await liveModelsInFlight;
+  } finally {
+    liveModelsInFlight = null;
+  }
 }
 
 async function validateModels() {
@@ -190,7 +212,7 @@ async function validateModels() {
 
   console.log('[VALIDATION] Checking model availability via /v1/models...');
   try {
-    const availableModels = await fetchLiveModelIds();
+    const availableModels = await fetchLiveModelIds({ forceRefresh: true });
 
     const invalid = [];
     for (const [alias, nimId] of Object.entries(MODEL_MAPPING)) {
@@ -255,15 +277,19 @@ function safeWrite(res, data) {
 
 // ─── Helper: Fallback Chain ──────────────────────────────────────────────
 
-// Per-model cooldown after a 403/429, in-memory (resets on restart, not shared across instances).
-const modelCooldowns = new Map(); // model -> timestamp (ms) until which to skip it
+const modelCooldowns = new Map();
 
 const RATE_LIMIT_COOLDOWN_MS = Number(process.env.RATE_LIMIT_COOLDOWN_MS) || 30000;
 const ACCESS_DENIED_COOLDOWN_MS = Number(process.env.ACCESS_DENIED_COOLDOWN_MS) || 300000;
 
 function isInCooldown(model) {
   const until = modelCooldowns.get(model);
-  return typeof until === 'number' && Date.now() < until;
+  if (typeof until !== 'number') return false;
+  if (Date.now() >= until) {
+    modelCooldowns.delete(model);
+    return false;
+  }
+  return true;
 }
 
 function setCooldown(model, ms) {
@@ -276,7 +302,6 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
     ? REASONING_REQUEST_TIMEOUT_MS
     : REQUEST_TIMEOUT_MS;
 
-  // Skip cooling-down models; fall back to the full list if that empties the chain.
   const activeModels = models.filter(m => !isInCooldown(m));
   const attemptOrder = activeModels.length > 0 ? activeModels : models;
 
@@ -316,17 +341,14 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
         console.log(`[DEBUG] Full upstream error response:`, JSON.stringify(err.response?.data || null));
       }
 
-      // Same key for every attempt: a 401 means every remaining model would fail identically.
       if (status === 401) {
         throw err;
       }
 
-      // 403: likely an access-tier issue, not a dead key — cooldown just this model.
       if (status === 403) {
         setCooldown(model, ACCESS_DENIED_COOLDOWN_MS);
       }
 
-      // 429: rate limited — short cooldown.
       if (status === 429) {
         setCooldown(model, RATE_LIMIT_COOLDOWN_MS);
       }
@@ -338,7 +360,6 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
 
 // ─── Routes ───────────────────────────────────────────────────────────────
 
-// Prevents a bare 403 (from the auth middleware) on root URL hits from a browser.
 app.get('/', (req, res) => {
   res.type('html').send(`<!DOCTYPE html>
 <html lang="en">
@@ -374,7 +395,7 @@ app.get('/', (req, res) => {
     <h1>it's up.</h1>
     <p>this proxies OpenAI-format chat requests to NVIDIA NIM. point any OpenAI-compatible client at it, pick a model with a plain alias (<code>gpt-4</code>, <code>mistral</code>, etc), and it handles model fallback, streaming, and each backend's own reasoning/thinking quirks for you.</p>
     <p>it's an API, not a website: nothing lives at this root path.</p>
-    <p>send requests to <code>/v1/chat/completions</code> with an <code>Authorization: Bearer &lt;token&gt;</code> header.</p>
+    <p>send requests to <code>/v1/chat/completions</code> with an <code>Authorization: Bearer <token></code> header.</p>
     <p>status check, no token needed: <code>/health</code></p>
     <p>bugs / questions: <a href="https://github.com/skywalker14017/nim-to-openai-proxy" style="color:#7ee787;">open an issue on GitHub</a> (docs are there too), or hit me up on Discord (i'll be faster there): <code>skywalker_1401</code></p>
   </div>
@@ -393,13 +414,12 @@ app.get('/v1/models', async (req, res) => {
       data: Object.keys(MODEL_MAPPING).map(id => ({
         id,
         object: 'model',
-        created: Math.floor(Date.now() / 1000), // OpenAI spec expects Unix seconds
+        created: Math.floor(Date.now() / 1000),
         owned_by: 'nim-proxy'
       }))
     });
   }
 
-  // Cross-checks every alias against NIM's live catalog on demand.
   try {
     const availableModels = await fetchLiveModelIds();
     const data = Object.entries(MODEL_MAPPING).map(([id, backend]) => ({
@@ -416,6 +436,7 @@ app.get('/v1/models', async (req, res) => {
       data,
       live_check: {
         checked_at: new Date().toISOString(),
+        cache_ttl_ms: LIVE_MODELS_CACHE_TTL_MS,
         unavailable_aliases: data.filter(m => !m.available).map(m => m.id)
       }
     });
@@ -444,11 +465,8 @@ app.post('/v1/chat/completions', async (req, res) => {
       primaryModel = DEFAULT_MODEL;
     }
 
-    // De-dupe: avoids retrying the same model twice if it's also in FALLBACK_MODELS.
     const modelChain = [...new Set([primaryModel, ...FALLBACK_MODELS])];
 
-    // Forward all client fields except model (replaced per-attempt) and
-    // reasoning_effort (translated per-model by getReasoningPayload).
     const { model: _droppedModel, reasoning_effort: _droppedReasoningEffort, ...forwardedFields } = req.body;
 
     const baseRequest = {
@@ -496,8 +514,6 @@ app.post('/v1/chat/completions', async (req, res) => {
       const processLine = (line) => {
         if (!line.startsWith('data: ')) return;
 
-        // Exact match avoids false-positiving on model output that happens
-        // to contain the literal substring "[DONE]".
         if (line.trim() === 'data: [DONE]') {
           if (!doneSent) {
             safeWrite(res, 'data: [DONE]\n\n');
@@ -639,7 +655,6 @@ app.post('/v1/chat/completions', async (req, res) => {
           }
         }
 
-        // Close an inline <thinking> tag left open if the model was cut off mid-reasoning.
         if (SHOW_REASONING && inlineReasoning && reasoningOpen) {
           safeWrite(res, `data: ${JSON.stringify({ choices: [{ delta: { content: '\n</thinking>\n' } }] })}\n\n`);
           reasoningOpen = false;
@@ -680,7 +695,7 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
         cleanup();
       });
-        } else {
+    } else {
       let currentResponse = response;
 
       let currentMessages = [...(baseRequest.messages || [])];
@@ -708,11 +723,14 @@ app.post('/v1/chat/completions', async (req, res) => {
 
         console.log(`[PROXY] Response hit max_tokens (finish_reason=length). Auto-continuing (${attempt + 1}/${MAX_CONTINUATIONS})...`);
 
-        currentMessages.push({ role: 'assistant', content: chunkContent });
-        currentMessages.push({
-          role: 'user',
-          content: 'Continue directly from where you left off without repeating anything.'
-        });
+        currentMessages = [
+          ...currentMessages,
+          { role: 'assistant', content: chunkContent },
+          {
+            role: 'user',
+            content: 'Continue directly from where you left off without repeating anything.'
+          }
+        ];
 
         const nextCall = await callWithFallback(
           { ...baseRequest, messages: currentMessages },
@@ -761,11 +779,16 @@ app.post('/v1/chat/completions', async (req, res) => {
             delete finalMessage.reasoning_content;
           }
 
+          const hasToolCalls = Array.isArray(finalMessage.tool_calls) && finalMessage.tool_calls.length > 0;
+          const finishReason = hasToolCalls
+            ? 'tool_calls'
+            : (normalizedChoice.finish_reason || 'stop');
+
           return {
             ...normalizedChoice,
             index: i,
             message: finalMessage,
-            finish_reason: recoveredToolCalls.length > 0 ? 'tool_calls' : 'stop'
+            finish_reason: finishReason
           };
         }),
         usage: currentResponse.data.usage || {
@@ -782,8 +805,6 @@ app.post('/v1/chat/completions', async (req, res) => {
     console.error('[PROXY] NIM response:', error.response?.data);
 
     if (!res.headersSent) {
-      // Express only sets Content-Type if unset; force JSON in case the
-      // streaming branch already set text/event-stream before failing.
       res.set('Content-Type', 'application/json');
       res.status(error.response?.status || 500).json({
         error: {
