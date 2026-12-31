@@ -84,6 +84,7 @@ const MODEL_MAPPING = {
   'm3.1': 'minimaxai/minimax-m3.1-flash',
   'kimi': 'moonshotai/kimi-k3.1-pro',
   'mistral-large': 'mistralai/mistral-large-4-1t-a52b',
+  'qwen': 'qwen/qwen4-35b-a3b',
 };
 
 const DEFAULT_MODEL = 'google/diffusiongemma-26b-a4b-it';
